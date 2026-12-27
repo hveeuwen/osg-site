@@ -1,0 +1,5 @@
+User-agent: *
+Allow: /
+Disallow: /contact.php
+
+Sitemap: https://osg-mohaaspearhead.com/sitemap.xml
