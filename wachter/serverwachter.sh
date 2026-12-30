@@ -6,6 +6,10 @@
 # Logboek en geheugen: ~/osg-logs/wachter.txt en ~/osg-logs/wachter.json
 
 mkdir -p "$HOME/osg-logs"
+# Statusbriefje op de website (zonder privégegevens), zodat we van buitenaf kunnen zien of de wachter draait
+STATUS="$HOME/domains/osg-mohaaspearhead.com/public_html/wachter-status.txt"
+export STATUS
+echo "laatste start: $(date '+%Y-%m-%d %H:%M:%S')" > "$STATUS" 2>/dev/null
 PHP=""
 for p in $(command -v php 2>/dev/null) /usr/local/bin/php /usr/bin/php \
          /usr/local/php84/bin/php /usr/local/php83/bin/php /usr/local/php82/bin/php \
@@ -14,9 +18,11 @@ for p in $(command -v php 2>/dev/null) /usr/local/bin/php /usr/bin/php \
 done
 if [ -z "$PHP" ]; then
     echo "$(date) GEEN PHP GEVONDEN, wachter kan niet draaien" >> "$HOME/osg-logs/wachter.txt"
+    echo "FOUT: geen PHP gevonden" >> "$STATUS" 2>/dev/null
     echo "OSG serverwachter: geen PHP gevonden" >&2
     exit 1
 fi
+echo "php: $PHP" >> "$STATUS" 2>/dev/null
 
 exec "$PHP" -d display_errors=stderr <<'PHPCODE'
 <?php
@@ -39,14 +45,21 @@ function logregel($tekst) {
     global $LOG;
     @file_put_contents($LOG, date('Y-m-d H:i:s') . ' | ' . $tekst . "\n", FILE_APPEND);
 }
+function status($tekst) {
+    $f = getenv('STATUS');
+    if ($f) @file_put_contents($f, $tekst . "\n", FILE_APPEND);
+}
+status('php-versie: ' . PHP_VERSION);
 
 $config = @include($THUIS . '/.osg-config.php');
 if (!is_array($config) || empty($config['ontvanger'])) {
     logregel('GEEN ONTVANGER: ~/.osg-config.php ontbreekt of is leeg');
+    status('FOUT: geen ontvanger ingesteld (~/.osg-config.php)');
     fwrite(STDERR, "OSG serverwachter: geen ontvanger ingesteld\n");
     exit(1);
 }
 $ONTVANGER = $config['ontvanger'];
+status('ontvanger ingesteld: ja');
 
 function stuur($titel, $tekst) {
     global $ONTVANGER, $AFZENDER;
@@ -54,7 +67,9 @@ function stuur($titel, $tekst) {
     $headers .= "MIME-Version: 1.0\r\n";
     $headers .= "Content-Type: text/plain; charset=UTF-8\r\n";
     $ok = mail($ONTVANGER, '=?UTF-8?B?' . base64_encode($titel) . '?=', $tekst, $headers, '-f' . $AFZENDER);
+    $fout = error_get_last();
     logregel(($ok ? 'mail verstuurd: ' : 'MAIL MISLUKT: ') . $titel);
+    status(($ok ? 'mail verstuurd: ' : 'FOUT: mail mislukt: ') . $titel . ($ok || !$fout ? '' : ' (' . $fout['message'] . ')'));
     return $ok;
 }
 
@@ -62,7 +77,7 @@ function stuur($titel, $tekst) {
 function vraag_server($ip, $poort) {
     for ($poging = 0; $poging < 3; $poging++) {
         $s = @stream_socket_client('udp://' . $ip . ':' . $poort, $nr, $fout, 3);
-        if (!$s) continue;
+        if (!$s) { status('FOUT: kan geen verbinding openen: ' . $fout); continue; }
         stream_set_timeout($s, 3);
         fwrite($s, "\xff\xff\xff\xff\x02getstatus\n");
         $data = fread($s, 65535);
@@ -95,13 +110,19 @@ function negeren($naam) {
 }
 
 // ---------- Geheugen van de vorige keer ----------
-$eerste_keer = !file_exists($STAND);
-$stand = $eerste_keer ? array() : json_decode((string) @file_get_contents($STAND), true);
+$stand = file_exists($STAND) ? json_decode((string) @file_get_contents($STAND), true) : array();
 if (!is_array($stand)) $stand = array();
-$stand += array('online' => array(), 'gemeld' => array(), 'fouten' => 0, 'storing' => false);
+$stand += array('online' => array(), 'gemeld' => array(), 'fouten' => 0, 'storing' => false, 'aan_gemeld' => false);
+$eerste_keer = !$stand['aan_gemeld'];
 $nu = time();
 
 $data = vraag_server($SERVER_IP, $SERVER_POORT);
+status('gameserver antwoordt: ' . ($data === null ? 'NEE' : 'ja'));
+if ($data === null && $eerste_keer) {
+    if (stuur('[OSG-server] De serverwachter staat aan, maar ziet de server nog niet',
+        "Hoi Hans,\n\nDe serverwachter draait en kan mailen, maar krijgt nog geen antwoord van de OSG-server ($SERVER_IP:$SERVER_POORT).\n"
+        . "Geef dit even door aan Claude, dan zoeken we uit waarom.\n\n— De OSG serverwachter")) $stand['aan_gemeld'] = true;
+}
 if ($data === null) {
     $stand['fouten']++;
     logregel('server gaf geen antwoord (' . $stand['fouten'] . 'x op rij)');
@@ -133,7 +154,7 @@ foreach ($spelers as $s) $lijst .= '  • ' . $s . (negeren($s) ? '  (eigen spel
 if ($lijst === '') $lijst = "  (niemand)\n";
 
 if ($eerste_keer) {
-    stuur('[OSG-server] De serverwachter staat aan ✅',
+    $stand['aan_gemeld'] = stuur('[OSG-server] De serverwachter staat aan ✅',
         "Hoi Hans,\n\nDe serverwachter draait! Elke 2 minuten kijk ik wie er op de OSG-server zit.\n"
         . "Komt er een nieuwe speler binnen, dan krijg je meteen een mail.\n\n"
         . "Nu online op $map:\n$lijst\n— De OSG serverwachter");
@@ -165,6 +186,7 @@ foreach ($stand['gemeld'] as $k => $t) if ($nu - $t > 86400) unset($stand['gemel
 $stand['online'] = $spelers;
 if (file_put_contents($STAND, json_encode($stand)) === false) {
     logregel('KAN GEHEUGEN NIET OPSLAAN: ' . $STAND);
+    status('FOUT: kan geheugen niet opslaan');
     fwrite(STDERR, "OSG serverwachter: kan $STAND niet schrijven\n");
     exit(1);
 }
