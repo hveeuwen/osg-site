@@ -2,6 +2,8 @@
 # OSG serverwachter
 # Kijkt (via de cronjob, elke 2 minuten) wie er op de OSG-gameserver zit
 # en mailt als er een nieuwe speler binnenkomt.
+# De spelerslijst komt van GameTracker (via https), want de VPS-firewall laat
+# geen rechtstreekse (UDP) vraag aan de gameserver door.
 # Het ontvangstadres staat NIET hier, maar in ~/.osg-config.php op de server.
 # Logboek en geheugen: ~/osg-logs/wachter.txt en ~/osg-logs/wachter.json
 
@@ -23,6 +25,13 @@ if [ -z "$PHP" ]; then
     exit 1
 fi
 echo "php: $PHP" >> "$STATUS" 2>/dev/null
+
+GTFILE="$HOME/osg-logs/gametracker.html"
+export GTFILE
+rm -f "$GTFILE"
+curl -fsS --max-time 30 -A "Mozilla/5.0 (OSG serverwachter)" -o "$GTFILE" \
+  "https://cache.gametracker.com/components/html0/?host=208.115.206.27:12203&showMap=0&showCurrPlayers=1&currentPlayersHeight=400&showTopPlayers=0&showBlogs=0&width=240" 2>/dev/null \
+  || rm -f "$GTFILE"
 
 exec "$PHP" -d display_errors=stderr <<'PHPCODE'
 <?php
@@ -73,32 +82,22 @@ function stuur($titel, $tekst) {
     return $ok;
 }
 
-// ---------- Server vragen wie er speelt ----------
-function vraag_server($ip, $poort) {
-    for ($poging = 0; $poging < 3; $poging++) {
-        $s = @stream_socket_client('udp://' . $ip . ':' . $poort, $nr, $fout, 3);
-        if (!$s) { status('FOUT: kan geen verbinding openen: ' . $fout); continue; }
-        stream_set_timeout($s, 3);
-        fwrite($s, "\xff\xff\xff\xff\x02getstatus\n");
-        $data = fread($s, 65535);
-        fclose($s);
-        if ($data !== false && strpos($data, 'statusResponse') !== false) return $data;
-    }
-    return null;
+// ---------- GameTracker lezen: wie speelt er? ----------
+function schoon($html) {
+    return trim(preg_replace('/\s+/', ' ', html_entity_decode(strip_tags($html), ENT_QUOTES, 'UTF-8')));
 }
-
-function lees_antwoord($data) {
-    $regels = explode("\n", $data);
+function lees_gametracker($bestand) {
+    $html = @file_get_contents($bestand);
+    if ($html === false || strpos($html, 'Online Players:') === false) return null;
     $info = array();
-    $delen = explode('\\', isset($regels[1]) ? $regels[1] : '');
-    for ($i = 1; $i + 1 < count($delen); $i += 2) $info[$delen[$i]] = $delen[$i + 1];
+    if (preg_match('#<b>Players:</b>\s*</div>\s*<div[^>]*>(.*?)</div>#s', $html, $m)) $info['spelers'] = schoon($m[1]);
+    if (preg_match('#<b>Map:</b>\s*</div>\s*<div[^>]*>(.*?)</div>#s', $html, $m))     $info['map'] = schoon($m[1]);
+    $deel = substr($html, strpos($html, 'Online Players:'));
+    $stop = strpos($deel, 'Top 10 Players:');
+    if ($stop !== false) $deel = substr($deel, 0, $stop);
     $spelers = array();
-    for ($r = 2; $r < count($regels); $r++) {
-        // "ping "naam"" of "score ping "naam""
-        if (preg_match('/^-?\d+\s+(?:-?\d+\s+)?"(.*)"\s*$/', $regels[$r], $m)) {
-            $naam = trim(preg_replace('/\^./', '', $m[1]));   // kleurcodes weg
-            if ($naam !== '') $spelers[] = $naam;
-        }
+    if (preg_match_all('#<a[^>]*href="https?://www\.gametracker\.com/player/[^"]*"[^>]*>(.*?)</a>#s', $deel, $mm)) {
+        foreach ($mm[1] as $n) { $n = schoon($n); if ($n !== '') $spelers[] = $n; }
     }
     return array($info, $spelers);
 }
@@ -112,24 +111,27 @@ function negeren($naam) {
 // ---------- Geheugen van de vorige keer ----------
 $stand = file_exists($STAND) ? json_decode((string) @file_get_contents($STAND), true) : array();
 if (!is_array($stand)) $stand = array();
-$stand += array('online' => array(), 'gemeld' => array(), 'fouten' => 0, 'storing' => false, 'aan_gemeld' => false);
+$stand += array('online' => array(), 'gemeld' => array(), 'fouten' => 0, 'storing' => false, 'aan_gemeld' => false, 'bron' => '');
+if ($stand['bron'] !== 'gametracker') {   // nieuwe werkwijze: opnieuw beginnen
+    $stand['aan_gemeld'] = false; $stand['storing'] = false; $stand['fouten'] = 0; $stand['bron'] = 'gametracker';
+}
 $eerste_keer = !$stand['aan_gemeld'];
 $nu = time();
 
-$data = vraag_server($SERVER_IP, $SERVER_POORT);
-status('gameserver antwoordt: ' . ($data === null ? 'NEE' : 'ja'));
+$data = lees_gametracker(getenv('GTFILE'));
+status('GameTracker gelezen: ' . ($data === null ? 'NEE' : 'ja'));
 if ($data === null && $eerste_keer) {
     if (stuur('[OSG-server] De serverwachter staat aan, maar ziet de server nog niet',
-        "Hoi Hans,\n\nDe serverwachter draait en kan mailen, maar krijgt nog geen antwoord van de OSG-server ($SERVER_IP:$SERVER_POORT).\n"
+        "Hoi Hans,\n\nDe serverwachter draait en kan mailen, maar kan de spelerslijst op GameTracker nog niet lezen.\n"
         . "Geef dit even door aan Claude, dan zoeken we uit waarom.\n\n— De OSG serverwachter")) $stand['aan_gemeld'] = true;
 }
 if ($data === null) {
     $stand['fouten']++;
-    logregel('server gaf geen antwoord (' . $stand['fouten'] . 'x op rij)');
+    logregel('GameTracker niet gelezen (' . $stand['fouten'] . 'x op rij)');
     if ($stand['fouten'] >= $STORING_NA && !$stand['storing']) {
         stuur('[OSG-server] Server niet bereikbaar',
-            "Hoi Hans,\n\nDe OSG-server ($SERVER_IP:$SERVER_POORT) geeft al ruim een kwartier geen antwoord.\n"
-            . "Misschien staat hij uit of is hij aan het herstarten. Kijk even in het PingPerfect-panel.\n\n"
+            "Hoi Hans,\n\nDe serverwachter kan al ruim een kwartier de spelerslijst op GameTracker niet lezen.\n"
+            . "Meestal is dat een storing bij GameTracker die vanzelf overgaat. Blijft het lang zo, geef het dan door aan Claude.\n\n"
             . "Je krijgt een mail zodra hij weer bereikbaar is.\n\n— De OSG serverwachter");
         $stand['storing'] = true;
     }
@@ -137,13 +139,13 @@ if ($data === null) {
     exit(0);
 }
 
-list($info, $spelers) = lees_antwoord($data);
-$map  = isset($info['mapname']) ? $info['mapname'] : '?';
-$naam = isset($info['sv_hostname']) ? preg_replace('/\^./', '', $info['sv_hostname']) : 'OSG-server';
-$max  = isset($info['sv_maxclients']) ? $info['sv_maxclients'] : '?';
+list($info, $spelers) = $data;
+$map  = isset($info['map']) ? $info['map'] : '?';
+$aantal = isset($info['spelers']) ? $info['spelers'] : count($spelers);
+status('online volgens GameTracker: ' . $aantal);
 
 if ($stand['storing']) {
-    stuur('[OSG-server] Server is weer bereikbaar', "Hoi Hans,\n\nGoed nieuws: de OSG-server antwoordt weer.\n"
+    stuur('[OSG-server] Server is weer bereikbaar', "Hoi Hans,\n\nGoed nieuws: GameTracker is weer te lezen.\n"
         . 'Er zijn nu ' . count($spelers) . " speler(s) online, map: $map.\n\n— De OSG serverwachter");
 }
 $stand['fouten'] = 0;
@@ -175,7 +177,7 @@ if ($eerste_keer) {
         stuur($titel,
             "Hoi Hans,\n\nEr is iemand op de OSG-server gekomen! 🎯\n\n"
             . 'Nieuw: ' . implode(', ', $nieuw) . "\n"
-            . 'Online nu (' . count($spelers) . "/$max) op $map:\n$lijst\n"
+            . 'Online nu (' . $aantal . ") op $map:\n$lijst\n"
             . "Snel erbij? Open de console in het spel en typ:\n  connect $SERVER_IP:$SERVER_POORT\n\n"
             . 'Gezien om ' . date('H:i') . " uur.\n— De OSG serverwachter");
     }
