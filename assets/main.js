@@ -34,6 +34,8 @@
     s4t: 'Start Spearhead en kom erbij.',
     s4b: 'Start het spel met <code>launch_openmohaa_spearhead.exe</code> en verbind met <code>208.115.206.27:12203</code>. Tot op het slagveld!',
     fullGuide: 'VOLLEDIGE UITLEG + VEELGESTELDE PROBLEMEN',
+    ckText: 'We gebruiken cookies om anoniem bij te houden hoeveel bezoekers er komen. Is dat goed?',
+    ckYes: 'PRIMA', ckNo: 'LIEVER NIET', ckLink: 'Cookie-instellingen',
     footer: 'Een fansite van spelers, voor spelers. Niet verbonden aan EA of de makers van Medal of Honor. Alle merknamen zijn van hun eigenaren.',
     /* how-to-play */
     h1: 'Zo speel je Medal of Honor: Spearhead in 2027',
@@ -136,6 +138,22 @@
     langBtns[i].addEventListener('click', function () { setLang(this.getAttribute('data-lang'), true); });
   }
 
+  /* Cookiemelding: Google Analytics telt pas mee na "ja" */
+  var ck = document.getElementById('cookie');
+  if (ck) {
+    if (!load('osg-cookies')) ck.hidden = false;
+    var kies = function (e) {
+      var v = e.currentTarget.getAttribute('data-cookie');
+      store('osg-cookies', v);
+      if (typeof window.gtag === 'function') window.gtag('consent', 'update', { analytics_storage: v === 'ja' ? 'granted' : 'denied' });
+      ck.hidden = true;
+    };
+    var kb = ck.querySelectorAll('[data-cookie]');
+    for (i = 0; i < kb.length; i++) kb[i].addEventListener('click', kies);
+    var open = document.getElementById('cookie-open');
+    if (open) open.addEventListener('click', function () { ck.hidden = false; });
+  }
+
   /* ---------- Contactformulier ---------- */
   var form = document.getElementById('contact-form');
   if (!form) return;
@@ -197,4 +215,5 @@
     zetToken();
     form.elements.naam.focus();
   });
+
 })();
